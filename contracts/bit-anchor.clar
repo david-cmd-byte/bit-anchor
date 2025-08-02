@@ -185,3 +185,101 @@
     )
   )
 )
+
+;; Accrue interest for individual user position
+(define-private (accrue-position-interest (user principal))
+  (let (
+      (position (unwrap! (map-get? positions user) {
+        debt: u0,
+        collateral: u0,
+        last-update-block: stacks-block-height,
+      }))
+      (debt (get debt position))
+      (collateral (get collateral position))
+      (last-update (get last-update-block position))
+      (blocks-passed (- stacks-block-height last-update))
+      (interest-accrued (calculate-interest debt blocks-passed))
+      (new-debt (+ debt interest-accrued))
+      (updated-position {
+        collateral: collateral,
+        debt: new-debt,
+        last-update-block: stacks-block-height,
+      })
+    )
+    (begin
+      (if (> blocks-passed u0)
+        (map-set positions user updated-position)
+        false
+      )
+      updated-position
+    )
+  )
+)
+
+;; PRICE ORACLE & DATA VALIDATION
+
+;; Retrieve current Bitcoin price with staleness validation
+(define-read-only (get-current-price)
+  (match (var-get btc-price-in-usd)
+    price-data (let (
+        (price (get price price-data))
+        (timestamp (get timestamp price-data))
+        (current-timestamp (var-get current-time))
+      )
+      (if (>= (- current-timestamp timestamp) PRICE_EXPIRY)
+        ERR-PRICE-EXPIRED
+        (if (<= price u0)
+          ERR-PRICE-EXPIRED
+          (ok price)
+        )
+      )
+    )
+    ERR-NO-PRICE-DATA
+  )
+)
+
+;; CORE PROTOCOL FUNCTIONS - POSITION MANAGEMENT
+
+;; Create new collateralized debt position or expand existing one
+(define-public (create-position
+    (btc-amount uint)
+    (stable-amount uint)
+  )
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+    (asserts! (>= btc-amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (>= stable-amount MINIMUM_LOAN_AMOUNT) ERR-MINIMUM-LOAN-REQUIRED)
+    ;; Retrieve validated Bitcoin price from oracle
+    (let (
+        (btc-price (try! (get-current-price)))
+        (user tx-sender)
+        (existing-position (map-get? positions user))
+      )
+      (begin
+        ;; Update global interest calculations
+        (accrue-global-interest)
+        ;; Handle existing position updates or create new position
+        (let ((current-position (if (is-some existing-position)
+            (accrue-position-interest user)
+            {
+              collateral: u0,
+              debt: u0,
+              last-update-block: stacks-block-height,
+            }
+          )))
+          ;; Calculate new position parameters
+          (let (
+              (old-collateral (get collateral current-position))
+              (old-debt (get debt current-position))
+              (new-collateral (+ old-collateral btc-amount))
+              (new-debt (+ old-debt stable-amount))
+              (min-required-collateral (required-collateral new-debt btc-price))
+            )
+            (begin
+              ;; Enforce collateralization requirements
+              (asserts!
+                (>= (collateral-value new-collateral btc-price)
+                  min-required-collateral
+                )
+                ERR-INSUFFICIENT-COLLATERAL
+              )
