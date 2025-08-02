@@ -384,3 +384,110 @@
     )
   )
 )
+
+;; Withdraw Bitcoin collateral while maintaining safe collateralization
+(define-public (withdraw-collateral (btc-amount uint))
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+    (asserts! (> btc-amount u0) ERR-INVALID-AMOUNT)
+    ;; Retrieve current Bitcoin price for validation
+    (let (
+        (btc-price (try! (get-current-price)))
+        (user tx-sender)
+      )
+      (begin
+        ;; Process interest accruals
+        (accrue-global-interest)
+        ;; Update position with accumulated interest
+        (let (
+            (updated-position (accrue-position-interest user))
+            (current-debt (get debt updated-position))
+            (current-collateral (get collateral updated-position))
+            (new-collateral (- current-collateral btc-amount))
+            (min-required-collateral (required-collateral current-debt btc-price))
+          )
+          (begin
+            ;; Validate withdrawal limits and collateralization safety
+            (asserts! (<= btc-amount current-collateral)
+              ERR-INSUFFICIENT-COLLATERAL
+            )
+            (asserts!
+              (>= (collateral-value new-collateral btc-price)
+                min-required-collateral
+              )
+              ERR-UNDERCOLLATERALIZED
+            )
+            ;; Update position with reduced collateral
+            (map-set positions user {
+              collateral: new-collateral,
+              debt: current-debt,
+              last-update-block: stacks-block-height,
+            })
+            ;; Update global collateral tracking
+            (var-set total-collateral (- (var-get total-collateral) btc-amount))
+            (ok true)
+          )
+        )
+      )
+    )
+  )
+)
+
+;; Liquidate undercollateralized position with penalty mechanism
+(define-public (liquidate-position (user principal))
+  (begin
+    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+    (let (
+        (position (unwrap! (map-get? positions user) ERR-POSITION-NOT-FOUND))
+        (liquidator tx-sender)
+      )
+      (begin
+        (asserts! (not (is-eq user liquidator)) ERR-NOT-AUTHORIZED)
+        ;; Retrieve current Bitcoin price for liquidation calculation
+        (let ((btc-price (try! (get-current-price))))
+          (begin
+            ;; Process interest accruals before liquidation
+            (accrue-global-interest)
+            ;; Update position with final interest charges
+            (let (
+                (updated-position (accrue-position-interest user))
+                (debt (get debt updated-position))
+                (collateral (get collateral updated-position))
+                (collateral-value-usd (collateral-value collateral btc-price))
+                (min-safety-value (/ (* debt LIQUIDATION-THRESHOLD) u100))
+              )
+              (begin
+                ;; Verify position qualifies for liquidation
+                (asserts! (< collateral-value-usd min-safety-value)
+                  ERR-NOT-AUTHORIZED
+                )
+                ;; Liquidator covers outstanding debt
+                (try! (ft-burn? bitanchor-usd debt liquidator))
+                ;; Calculate liquidation penalty and distribute rewards
+                (let (
+                    (liquidation-bonus (/ (* collateral LIQUIDATION-PENALTY) u100))
+                    (liquidator-collateral (- collateral liquidation-bonus))
+                  )
+                  (begin
+                    ;; Update global protocol metrics
+                    (var-set total-collateral
+                      (- (var-get total-collateral) collateral)
+                    )
+                    (var-set total-debt (- (var-get total-debt) debt))
+                    ;; Remove liquidated position from storage
+                    (map-delete positions user)
+                    ;; Add liquidation penalty to protocol revenue
+                    (var-set stability-fee
+                      (+ (var-get stability-fee) liquidation-bonus)
+                    )
+                    (ok true)
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
