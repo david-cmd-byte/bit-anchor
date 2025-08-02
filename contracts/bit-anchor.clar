@@ -491,3 +491,51 @@
     )
   )
 )
+
+;; READ-ONLY QUERY & ANALYTICS FUNCTIONS
+
+;; Retrieve complete user position information
+(define-read-only (get-position (user principal))
+  (map-get? positions user)
+)
+
+;; Calculate current collateralization ratio for position
+(define-read-only (get-collateralization-ratio (user principal))
+  (match (map-get? positions user)
+    position (match (var-get btc-price-in-usd)
+      price-data (let (
+          (price (get price price-data))
+          (collateral (get collateral position))
+          (debt (get debt position))
+        )
+        (if (is-eq debt u0)
+          none
+          (some (/ (* (collateral-value collateral price) u100) debt))
+        )
+      )
+      none
+    )
+    none
+  )
+)
+
+;; Get comprehensive protocol statistics and metrics
+(define-read-only (get-protocol-stats)
+  {
+    total-debt: (var-get total-debt),
+    total-collateral: (var-get total-collateral),
+    stability-fee: (var-get stability-fee),
+    protocol-paused: (var-get protocol-paused),
+    btc-price: (var-get btc-price-in-usd),
+  }
+)
+
+;; CONTRACT INITIALIZATION & DEPLOYMENT
+
+;; Initialize protocol ownership to contract deployer
+(define-private (set-contract-owner)
+  (var-set protocol-owner tx-sender)
+)
+
+;; Execute contract initialization sequence
+(set-contract-owner)
