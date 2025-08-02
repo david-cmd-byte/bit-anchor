@@ -283,3 +283,104 @@
                 )
                 ERR-INSUFFICIENT-COLLATERAL
               )
+              ;; Update user position in storage
+              (map-set positions user {
+                collateral: new-collateral,
+                debt: new-debt,
+                last-update-block: stacks-block-height,
+              })
+              ;; Update global protocol metrics
+              (var-set total-collateral (+ (var-get total-collateral) btc-amount))
+              (var-set total-debt (+ (var-get total-debt) stable-amount))
+              ;; Mint synthetic USD tokens to user
+              (ft-mint? bitanchor-usd stable-amount user)
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+;; Add additional Bitcoin collateral to existing position
+(define-public (add-collateral (btc-amount uint))
+  (let (
+      (user tx-sender)
+      (position (unwrap! (map-get? positions user) ERR-POSITION-NOT-FOUND))
+    )
+    (begin
+      (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+      (asserts! (> btc-amount u0) ERR-INVALID-AMOUNT)
+      ;; Process interest accruals
+      (accrue-global-interest)
+      ;; Update position with accumulated interest
+      (let (
+          (updated-position (accrue-position-interest user))
+          (new-debt (get debt updated-position))
+          (current-collateral (get collateral updated-position))
+          (new-collateral (+ current-collateral btc-amount))
+        )
+        (begin
+          ;; Store updated position with additional collateral
+          (map-set positions user {
+            collateral: new-collateral,
+            debt: new-debt,
+            last-update-block: stacks-block-height,
+          })
+          ;; Update global collateral tracking
+          (var-set total-collateral (+ (var-get total-collateral) btc-amount))
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+;; Repay synthetic USD debt and potentially close position
+(define-public (repay-debt (amount uint))
+  (let (
+      (user tx-sender)
+      (position (unwrap! (map-get? positions user) ERR-POSITION-NOT-FOUND))
+    )
+    (begin
+      (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+      (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+      ;; Process global interest calculations
+      (accrue-global-interest)
+      ;; Update position with accrued interest charges
+      (let (
+          (updated-position (accrue-position-interest user))
+          (current-debt (get debt updated-position))
+          (collateral (get collateral updated-position))
+          (repay-amount (if (> amount current-debt)
+            current-debt
+            amount
+          ))
+          (new-debt (- current-debt repay-amount))
+        )
+        (begin
+          (asserts! (<= repay-amount current-debt) ERR-INSUFFICIENT-DEBT)
+          ;; Burn synthetic USD tokens from user balance
+          (try! (ft-burn? bitanchor-usd repay-amount user))
+          ;; Handle position closure or partial repayment
+          (if (is-eq new-debt u0)
+            ;; Complete repayment - close position and release collateral
+            (begin
+              (map-delete positions user)
+              (var-set total-collateral (- (var-get total-collateral) collateral))
+            )
+            ;; Partial repayment - update position
+            (map-set positions user {
+              collateral: collateral,
+              debt: new-debt,
+              last-update-block: stacks-block-height,
+            })
+          )
+          ;; Update global debt tracking
+          (var-set total-debt (- (var-get total-debt) repay-amount))
+          (ok true)
+        )
+      )
+    )
+  )
+)
